@@ -1,0 +1,184 @@
+#!/bin/bash
+# ============================================================
+# 🚀 Deploy Full-Stack App (React + Node) on AWS ECS Fargate
+# with Application Load Balancer (Single-File Demo Script)
+# ============================================================
+
+set -e
+
+# ----- CONFIG -----
+AWS_REGION="us-east-1"
+ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
+CLUSTER_NAME="fullstack-cluster"
+FRONTEND_REPO="fullstack-frontend"
+BACKEND_REPO="fullstack-backend"
+FRONTEND_IMAGE="$ACCOUNT_ID.dkr.ecr.$AWS_REGION.amazonaws.com/$FRONTEND_REPO:latest"
+BACKEND_IMAGE="$ACCOUNT_ID.dkr.ecr.$AWS_REGION.amazonaws.com/$BACKEND_REPO:latest"
+
+echo "=== STEP 1: Create ECR Repositories ==="
+aws ecr create-repository --repository-name $FRONTEND_REPO --region $AWS_REGION || true
+aws ecr create-repository --repository-name $BACKEND_REPO --region $AWS_REGION || true
+
+echo "=== STEP 2: Login to ECR ==="
+aws ecr get-login-password --region $AWS_REGION | docker login --username AWS --password-stdin $ACCOUNT_ID.dkr.ecr.$AWS_REGION.amazonaws.com
+
+# -------------------------------------------------------------------
+# 🧩 Create minimal Dockerized apps directly (no external files)
+# -------------------------------------------------------------------
+
+mkdir -p backend frontend
+
+# ----- Backend -----
+cat > backend/server.js <<'EOF'
+import express from 'express';
+const app = express();
+app.get('/api', (req,res)=>res.json({msg:"Hello from Backend!"}));
+app.get('/health', (req,res)=>res.sendStatus(200));
+app.listen(3000, ()=>console.log("Backend running on port 3000"));
+EOF
+
+cat > backend/package.json <<'EOF'
+{
+  "name": "backend",
+  "type": "module",
+  "dependencies": { "express": "^4.18.2" },
+  "scripts": { "start": "node server.js" }
+}
+EOF
+
+cat > backend/Dockerfile <<'EOF'
+FROM node:18-alpine
+WORKDIR /app
+COPY package*.json ./
+RUN npm ci
+COPY . .
+EXPOSE 3000
+CMD ["npm", "start"]
+EOF
+
+# ----- Frontend -----
+cat > frontend/Dockerfile <<'EOF'
+FROM node:18-alpine AS build
+WORKDIR /app
+RUN npx create-react-app . --template cra-template-pwa && \
+    echo "import React from 'react';export default function App(){return(<div style={{textAlign:'center',marginTop:'50px',fontFamily:'Arial'}}><h2>🚀 React Frontend Deployed on AWS</h2><p>Load Balanced via ALB + ECS Fargate</p></div>);}" > src/App.js && \
+    npm run build
+FROM nginx:alpine
+COPY --from=build /app/build /usr/share/nginx/html
+EXPOSE 80
+CMD ["nginx","-g","daemon off;"]
+EOF
+
+# -------------------------------------------------------------------
+# 🧱 Build and Push both images
+# -------------------------------------------------------------------
+
+echo "=== STEP 3: Build and Push Docker Images ==="
+docker build -t $BACKEND_REPO ./backend
+docker tag $BACKEND_REPO:latest $BACKEND_IMAGE
+docker push $BACKEND_IMAGE
+
+docker build -t $FRONTEND_REPO ./frontend
+docker tag $FRONTEND_REPO:latest $FRONTEND_IMAGE
+docker push $FRONTEND_IMAGE
+
+# -------------------------------------------------------------------
+# ☁️ Create ECS Fargate Cluster, ALB, and Services
+# -------------------------------------------------------------------
+
+echo "=== STEP 4: Create ECS Cluster ==="
+aws ecs create-cluster --cluster-name $CLUSTER_NAME --region $AWS_REGION || true
+
+echo "=== STEP 5: Create Task Definitions ==="
+
+# Backend Task
+cat > backend_task.json <<EOF
+{
+  "family": "backend-task",
+  "networkMode": "awsvpc",
+  "requiresCompatibilities": ["FARGATE"],
+  "cpu": "256",
+  "memory": "512",
+  "executionRoleArn": "arn:aws:iam::$ACCOUNT_ID:role/ecsTaskExecutionRole",
+  "containerDefinitions": [{
+    "name": "backend",
+    "image": "$BACKEND_IMAGE",
+    "portMappings": [{ "containerPort": 3000, "protocol": "tcp" }],
+    "essential": true
+  }]
+}
+EOF
+aws ecs register-task-definition --cli-input-json file://backend_task.json
+
+# Frontend Task
+cat > frontend_task.json <<EOF
+{
+  "family": "frontend-task",
+  "networkMode": "awsvpc",
+  "requiresCompatibilities": ["FARGATE"],
+  "cpu": "256",
+  "memory": "512",
+  "executionRoleArn": "arn:aws:iam::$ACCOUNT_ID:role/ecsTaskExecutionRole",
+  "containerDefinitions": [{
+    "name": "frontend",
+    "image": "$FRONTEND_IMAGE",
+    "portMappings": [{ "containerPort": 80, "protocol": "tcp" }],
+    "essential": true
+  }]
+}
+EOF
+aws ecs register-task-definition --cli-input-json file://frontend_task.json
+
+echo "=== STEP 6: Create Load Balancer ==="
+aws elbv2 create-load-balancer \
+  --name fullstack-alb \
+  --subnets $(aws ec2 describe-subnets --query "Subnets[0:2].SubnetId" --output text) \
+  --security-groups $(aws ec2 describe-security-groups --query "SecurityGroups[0].GroupId" --output text) \
+  --region $AWS_REGION > alb_output.json
+
+ALB_ARN=$(jq -r '.LoadBalancers[0].LoadBalancerArn' alb_output.json)
+VPC_ID=$(aws ec2 describe-vpcs --query "Vpcs[0].VpcId" --output text)
+
+# Target groups
+BACKEND_TG=$(aws elbv2 create-target-group \
+  --name backend-tg \
+  --protocol HTTP --port 3000 --target-type ip \
+  --vpc-id $VPC_ID --query "TargetGroups[0].TargetGroupArn" --output text)
+
+FRONTEND_TG=$(aws elbv2 create-target-group \
+  --name frontend-tg \
+  --protocol HTTP --port 80 --target-type ip \
+  --vpc-id $VPC_ID --query "TargetGroups[0].TargetGroupArn" --output text)
+
+# Listener
+aws elbv2 create-listener \
+  --load-balancer-arn $ALB_ARN \
+  --protocol HTTP --port 80 \
+  --default-actions Type=forward,TargetGroupArn=$FRONTEND_TG
+
+echo "=== STEP 7: Create ECS Services ==="
+SUBNETS=$(aws ec2 describe-subnets --query "Subnets[0:2].SubnetId" --output text)
+SECURITY_GROUP=$(aws ec2 describe-security-groups --query "SecurityGroups[0].GroupId" --output text)
+
+aws ecs create-service \
+  --cluster $CLUSTER_NAME \
+  --service-name backend-service \
+  --task-definition backend-task \
+  --launch-type FARGATE \
+  --desired-count 1 \
+  --network-configuration "awsvpcConfiguration={subnets=[$SUBNETS],securityGroups=[$SECURITY_GROUP],assignPublicIp=ENABLED}" \
+  --load-balancers "targetGroupArn=$BACKEND_TG,containerName=backend,containerPort=3000" \
+  --region $AWS_REGION
+
+aws ecs create-service \
+  --cluster $CLUSTER_NAME \
+  --service-name frontend-service \
+  --task-definition frontend-task \
+  --launch-type FARGATE \
+  --desired-count 1 \
+  --network-configuration "awsvpcConfiguration={subnets=[$SUBNETS],securityGroups=[$SECURITY_GROUP],assignPublicIp=ENABLED}" \
+  --load-balancers "targetGroupArn=$FRONTEND_TG,containerName=frontend,containerPort=80" \
+  --region $AWS_REGION
+
+echo "=== ✅ DEPLOYMENT COMPLETE ==="
+aws elbv2 describe-load-balancers --names fullstack-alb --query "LoadBalancers[0].DNSName" --output text
